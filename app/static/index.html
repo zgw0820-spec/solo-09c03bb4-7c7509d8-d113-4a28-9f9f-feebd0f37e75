@@ -111,6 +111,27 @@
     </div>
     <div class="hint">创建后会持久化整轮顺序；切换进程数不会重算编号，只重切分片。</div>
 
+    <h2 style="margin-top:24px">逐 rank 确认（精简回执）</h2>
+    <div class="hint">
+      每个 rank 单独提交一次确认，回执只显示状态与步进度；未凑齐时额外显示已确认数 / 所需总数。
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="rankAckBtn" disabled>逐个确认本步各 rank</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <select id="compactToggle">
+        <option value="1">精简回执</option>
+        <option value="0">完整回执</option>
+      </select>
+    </div>
+    <div class="scroll" style="margin-top:10px; max-height:200px">
+      <table id="receiptTable">
+        <thead><tr><th>rank</th><th>回执</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="hint" id="receiptEmpty">逐 rank 确认后在这里显示每一条回执原文。</div>
+
     <h2 style="margin-top:24px">演示工具</h2>
     <div class="row">
       <button id="prefetchBtn" disabled>预取下一批</button>
@@ -264,6 +285,7 @@ function renderRun() {
 
   $("prefetchBtn").disabled = r.round_complete;
   $("ackBtn").disabled = r.round_complete;
+  $("rankAckBtn").disabled = r.round_complete;
   $("nextRoundBtn").disabled = !r.round_complete;
   $("resetBtn").disabled = false;
 }
@@ -359,32 +381,44 @@ async function prefetch() {
   } catch (e) { toast(e.message, "err"); }
 }
 
-async function ackStep() {
+async function ackOneRank() {
   if (!current) return;
   const step = current.next_step;
   if (step === null) return toast("本轮已全部确认", "err");
   const gen = current.generation;
   const pc = current.process_count;
+  const rows = $("receiptTable").querySelector("tbody");
+  $("receiptEmpty").style.display = "none";
   try {
-    // Confirm exactly what is displayed: fetch the plan for this step unless
-    // the prefetch already covers it, then replay every rank in order.
-    let plan = prefetched && prefetched.step === step ? prefetched.plan : null;
-    if (!plan) {
-      const body = await api(`/api/runs/${current.run_id}/plan?start_step=${step}&num_steps=1`);
-      plan = body.steps[0];
-    }
-    for (const rk of plan.ranks) {
-      await api(`/api/runs/${current.run_id}/confirm`, {
-        method: "POST",
-        body: JSON.stringify({
-          generation: gen, process_count: pc, step, rank: rk.rank,
-          samples: rk.samples,
-        }),
-      });
-    }
+    const body = await api(`/api/runs/${current.run_id}/plan?start_step=${step}&num_steps=1`);
+    const rk = body.steps[0].ranks[nextRankToAck];
+    const receipt = await api(`/api/runs/${current.run_id}/confirm`, {
+      method: "POST",
+      body: JSON.stringify({
+        generation: gen, process_count: pc, step, rank: rk.rank,
+        samples: rk.samples, compact: compactNow(),
+      }),
+    });
+    const advanced = receipt.status === "advanced";
+    nextRankToAck = advanced ? 0 : (rk.rank + 1) % pc;
+    const tr = document.createElement("tr");
+    const detail = receipt.status === "advanced"
+      ? `<span class="tag done">${receipt.status}</span> 步进度 ${receipt.confirmed_steps}`
+      : receipt.status === "partial"
+      ? `<span class="tag next">${receipt.status}</span> 已确认 ${receipt.acked_ranks} / 所需 ${receipt.required_ranks} · 步进度 ${receipt.confirmed_steps}`
+      : `<span class="tag wait">${receipt.status}</span> 步进度 ${receipt.confirmed_steps}`;
+    tr.innerHTML =
+      `<td class="mono">step ${step} · rank ${rk.rank}</td>` +
+      `<td class="mono">${detail}<div class="muted" style="font-size:11px;margin-top:4px">${JSON.stringify(receipt)}</div></td>`;
+    rows.appendChild(tr);
     await refresh();
     prefetched = null;
-    toast(`step ${step} 已被全部 rank 确认，进度推进`, "ok");
+    toast(
+      advanced
+        ? `step ${step} 已被全部 rank 确认，进度推进`
+        : `rank ${rk.rank} 已确认（${receipt.acked_ranks}/${receipt.required_ranks}），step ${step} 尚未凑齐`,
+      advanced ? "ok" : "",
+    );
   } catch (e) {
     // A stale-group rejection is expected after switching; surface it plainly.
     if (e.body && e.body.reason === "stale_generation") {
@@ -396,48 +430,28 @@ async function ackStep() {
   }
 }
 
-async function switchProcess() {
+
+
+const compactNow = () => $("compactToggle").value === "1";
+let nextRankToAck = 0;
+
+// "确认当前批": submit each remaining rank in turn, reusing the per-rank
+// path so every receipt is shown; switching to the next step resets rank 0.
+async function ackStep() {
   if (!current) return;
-  const pc = parseInt($("pc").value, 10);
-  if (pc === current.process_count) return toast("进程数未变化");
-  try {
-    const before = current.confirmed_steps;
-    current = await api(`/api/runs/${current.run_id}/switch`, {
-      method: "POST",
-      body: JSON.stringify({ process_count: pc, generation: current.generation }),
-    });
-    renderRun();
-    await loadPlan();
-    toast(`已切换到 ${pc} 进程，从 step ${current.confirmed_steps} 接续`, "ok");
-  } catch (e) { toast(e.message, "err"); }
+  const step = current.next_step;
+  if (step === null) return toast("本轮已全部确认", "err");
+  const pc = current.process_count;
+  for (let i = 0; i < pc; i++) {
+    if (!current || current.next_step !== step) break;
+    await ackOneRank();
+  }
 }
 
-async function nextRound() {
-  try {
-    current = await api(`/api/runs/${current.run_id}/next-round`, { method: "POST" });
-    renderRun();
-    await loadPlan();
-    await loadOrder();
-    toast(`已进入第 ${current.current_round} 轮`, "ok");
-  } catch (e) { toast(e.message, "err"); }
-}
-
-async function resetRun() {
-  try {
-    current = await api(`/api/runs/${current.run_id}/reset`, { method: "POST" });
-    renderRun();
-    await loadPlan();
-    toast("已重置进度到 step 0", "ok");
-  } catch (e) { toast(e.message, "err"); }
-}
-
-// Switching the process count applies immediately once a run is loaded.
-$("pc").addEventListener("change", () => {
-  if (current && parseInt($("pc").value, 10) !== current.process_count) switchProcess();
-});
 $("createBtn").addEventListener("click", createRun);
 $("prefetchBtn").addEventListener("click", prefetch);
 $("ackBtn").addEventListener("click", ackStep);
+$("rankAckBtn").addEventListener("click", ackOneRank);
 $("nextRoundBtn").addEventListener("click", nextRound);
 $("resetBtn").addEventListener("click", resetRun);
 

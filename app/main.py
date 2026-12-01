@@ -48,6 +48,13 @@ class ConfirmStep(BaseModel):
     step: int = Field(ge=0)
     rank: int = Field(ge=0)
     samples: list[int | None] | None = None
+    compact: bool = Field(
+        default=False,
+        description=(
+            "Lightweight receipt: status + step progress only; while the step "
+            "is incomplete it also carries acked_ranks/required_ranks."
+        ),
+    )
 
 
 def create_app(db_path: str | None = None) -> FastAPI:
@@ -201,7 +208,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
             step=body.step,
             rank=body.rank,
             samples=body.samples,
+            compact=body.compact,
+            missing_ranks=not body.compact,
         )
+        if body.compact:
+            # Compact receipts stay small on purpose: no run payload, no rank
+            # list, and no digest/preview is read back from the round.
+            return result
         result["run"] = _run_payload(store.get_run(run_id))
         return result
 
